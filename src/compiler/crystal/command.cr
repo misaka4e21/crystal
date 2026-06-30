@@ -265,7 +265,43 @@ class Crystal::Command
 
   private def build
     config = create_compiler "build"
-    config.compile
+    go_backend = config.compiler.backend == BackendKind::Go
+
+    if go_backend
+      # Go backend: compile generates Go source files in output_dir
+      output_dir = config.output_filename
+
+      # If -o was specified as a file path (has extension), use a separate source dir
+      go_output = if config.specified_output
+                    path = ::Path[config.output_filename].to_s
+                    if ::Path[path].extension.empty?
+                      # -o is a directory: sources and binary go there
+                      output_dir = path
+                      nil
+                    else
+                      # -o is a file: sources go to a temp dir, binary to the specified file
+                      output_dir = File.join(path + "_src")
+                      path
+                    end
+                  else
+                    nil
+                  end
+      config.compile(output_dir)
+      report_warnings
+      exit 1 if warnings_fail_on_exit?
+
+      # Build the Go binary
+      env = {"GOCACHE" => ENV["GOCACHE"]? || "/tmp/go-build-cache"}
+      build_args = {"build", "-buildvcs=false"}
+      build_args << "-o" << go_output if go_output
+      build_args << "."
+      build_result = Process.run("go", build_args, chdir: output_dir, env: env)
+      exit 1 unless build_result.success?
+    else
+      config.compile
+      report_warnings
+      exit 1 if warnings_fail_on_exit?
+    end
   end
 
   private def hierarchy
@@ -277,22 +313,66 @@ class Crystal::Command
 
   private def run_command(single_file = false)
     config = create_compiler "run", run: true, single_file: single_file
+    go_backend = config.compiler.backend == BackendKind::Go
+
     if config.specified_output
-      config.compile
-      report_warnings
-      exit 1 if warnings_fail_on_exit?
+      if go_backend
+        config.compile(config.output_filename)
+        report_warnings
+        exit 1 if warnings_fail_on_exit?
+
+        unless config.compiler.no_codegen?
+          temp_exe = Crystal.temp_executable("go-run")
+          env = {"GOCACHE" => ENV["GOCACHE"]? || "/tmp/go-build-cache"}
+          build_result = Process.run("go", {"build", "-buildvcs=false", "-o", temp_exe, "."},
+            chdir: config.output_filename, env: env)
+          unless build_result.success?
+            exit 1
+          end
+
+          execute temp_exe, config.arguments, config.compiler
+          File.delete?(temp_exe)
+        end
+      else
+        config.compile
+        report_warnings
+        exit 1 if warnings_fail_on_exit?
+      end
       return
     end
 
-    output_filename = Crystal.temp_executable(config.output_filename)
+    if go_backend
+      # Go backend: output_filename is the source directory
+      # Compile Go sources, build to a temp executable, run, then clean up
+      config.compile(config.output_filename)
 
-    config.compile output_filename
+      unless config.compiler.no_codegen?
+        report_warnings
+        exit 1 if warnings_fail_on_exit?
 
-    unless config.compiler.no_codegen?
-      report_warnings
-      exit 1 if warnings_fail_on_exit?
+        temp_exe = Crystal.temp_executable("go-run")
+        go_build_dir = config.output_filename
+        env = {"GOCACHE" => ENV["GOCACHE"]? || "/tmp/go-build-cache"}
+        build_result = Process.run("go", {"build", "-buildvcs=false", "-o", temp_exe, "."},
+          chdir: go_build_dir, env: env)
+        unless build_result.success?
+          exit 1
+        end
 
-      execute output_filename, config.arguments, config.compiler
+        execute temp_exe, config.arguments, config.compiler
+        File.delete?(temp_exe)
+      end
+    else
+      output_filename = Crystal.temp_executable(config.output_filename)
+
+      config.compile output_filename
+
+      unless config.compiler.no_codegen?
+        report_warnings
+        exit 1 if warnings_fail_on_exit?
+
+        execute output_filename, config.arguments, config.compiler
+      end
     end
   end
 
@@ -415,6 +495,7 @@ class Crystal::Command
     verbose = false
     check = false
     tallies = false
+    llvm_only_options_used = [] of String
 
     option_parser = parse_with_crystal_opts do |opts|
       opts.banner = "Usage: crystal #{command} [options] [programfile] [--] [arguments]\n\nOptions:"
@@ -422,7 +503,18 @@ class Crystal::Command
       unless no_codegen
         unless run
           opts.on("--cross-compile", "cross-compile") do |cross_compile|
+            llvm_only_options_used << "--cross-compile"
             compiler.cross_compile = true
+          end
+        end
+        opts.on("--backend NAME", "Select code generation backend: llvm or go") do |value|
+          case value
+          when "llvm"
+            compiler.backend = BackendKind::LLVM
+          when "go"
+            compiler.backend = BackendKind::Go
+          else
+            abort! "Invalid backend `#{value}`. Use llvm or go.", :USAGE_ERROR
           end
         end
         opts.on("-d", "--debug", "Add full symbolic debug info") do
@@ -433,6 +525,7 @@ class Crystal::Command
         end
 
         opts.on("--frame-pointers auto|always|non-leaf", "Control the preservation of frame pointers") do |value|
+          llvm_only_options_used << "--frame-pointers"
           if frame_pointers = FramePointers.parse?(value)
             compiler.frame_pointers = frame_pointers
           else
@@ -450,10 +543,12 @@ class Crystal::Command
         valid_emit_values.map!(&.gsub('_', '-').downcase)
 
         opts.on("--emit [#{valid_emit_values.join('|')}]", "Comma separated list of types of output for the compiler to emit") do |emit_values|
+          llvm_only_options_used << "--emit"
           compiler.emit_targets |= validate_emit_values(emit_values.split(',').map(&.strip))
         end
 
         opts.on("--x86-asm-syntax att|intel", "X86 dialect for --emit=asm: AT&T (default), Intel") do |value|
+          llvm_only_options_used << "--x86-asm-syntax"
           case value = LLVM::InlineAsmDialect.parse?(value)
           in Nil
             abort! "Invalid value `#{value}` for x86-asm-syntax", :USAGE_ERROR
@@ -527,12 +622,13 @@ class Crystal::Command
 
       unless no_codegen
         opts.on("--ll", "Dump ll to Crystal's cache directory") do
+          llvm_only_options_used << "--ll"
           compiler.dump_ll = true
         end
         opts.on("--link-flags FLAGS", "Additional flags to pass to the linker") do |some_link_flags|
           link_flags << some_link_flags
         end
-        target_specific_opts(opts, compiler)
+        target_specific_opts(opts, compiler, llvm_only_options_used)
         setup_compiler_warning_options(opts, compiler)
       end
 
@@ -589,6 +685,7 @@ class Crystal::Command
         end
         unless run
           opts.on("--target TRIPLE", "Target triple") do |triple|
+            llvm_only_options_used << "--target"
             compiler.codegen_target = Codegen::Target.new(triple)
           end
         end
@@ -639,22 +736,33 @@ class Crystal::Command
     end
     sources.concat gather_sources(filenames)
 
-    output_extension = compiler.cross_compile? ? compiler.codegen_target.object_extension : compiler.codegen_target.executable_extension
+    output_extension = if compiler.cross_compile?
+                           compiler.codegen_target.object_extension
+                         elsif compiler.backend == BackendKind::Go
+                           ""
+                         else
+                           compiler.codegen_target.executable_extension
+                         end
 
     # FIXME: The explicit cast should not be necessary (#15472)
     output_path = ::Path[opt_output_filename.as?(String) || "./"]
 
     if output_path.ends_with_separator? || File.directory?(output_path)
       first_filename = sources.first.filename
-      output_filename = (output_path / "#{::Path[first_filename].stem}#{output_extension}").normalize.to_s
+      if compiler.backend == BackendKind::Go
+        # Go backend: output is a directory, not a binary
+        output_filename = output_path.to_s
+      else
+        output_filename = (output_path / "#{::Path[first_filename].stem}#{output_extension}").normalize.to_s
 
-      # Check if we'll overwrite the main source file
-      if !compiler.no_codegen? && !run && first_filename == File.expand_path(output_filename)
-        abort! "compilation will overwrite source file '#{Crystal.relative_filename(first_filename)}', either change its extension to '.cr' or specify an output file with '-o'", :USAGE_ERROR
+        # Check if we'll overwrite the main source file
+        if !compiler.no_codegen? && !run && first_filename == File.expand_path(output_filename)
+          abort! "compilation will overwrite source file '#{Crystal.relative_filename(first_filename)}', either change its extension to '.cr' or specify an output file with '-o'", :USAGE_ERROR
+        end
       end
     else
       output_filename = output_path.to_s
-      if output_path.extension.empty?
+      if output_path.extension.empty? && compiler.backend != BackendKind::Go
         output_filename += output_extension
       end
     end
@@ -666,8 +774,13 @@ class Crystal::Command
 
     abort! "maximum number of threads cannot be lower than 1", :USAGE_ERROR if compiler.n_threads < 1
 
-    if !compiler.no_codegen? && !run && Dir.exists?(output_filename)
+    if !compiler.no_codegen? && !run && Dir.exists?(output_filename) && compiler.backend != BackendKind::Go
       abort! "can't use `#{output_filename}` as output filename because it's a directory", :USAGE_ERROR
+    end
+
+    # Validate LLVM-only options are not used with Go backend
+    if compiler.backend == BackendKind::Go && llvm_only_options_used.size > 0
+      abort! "Go backend does not support the following options: #{llvm_only_options_used.join(", ")}. Use --backend llvm for these options.", :USAGE_ERROR
     end
 
     if run
@@ -740,8 +853,9 @@ class Crystal::Command
     opts.invalid_option { }
   end
 
-  private def target_specific_opts(opts, compiler)
+  private def target_specific_opts(opts, compiler, llvm_only_options_used : Array(String))
     opts.on("--mcpu CPU", "Target specific cpu type") do |cpu|
+      llvm_only_options_used << "--mcpu"
       if cpu == "native"
         compiler.mcpu = LLVM.host_cpu_name
       else
@@ -755,9 +869,11 @@ class Crystal::Command
       end
     end
     opts.on("--mattr CPU", "Target specific features") do |features|
+      llvm_only_options_used << "--mattr"
       compiler.mattr = features
     end
     opts.on("--mcmodel MODEL", "Target specific code model") do |mcmodel|
+      llvm_only_options_used << "--mcmodel"
       compiler.mcmodel = case mcmodel
                          when "default" then LLVM::CodeModel::Default
                          when "tiny"    then LLVM::CodeModel::Tiny

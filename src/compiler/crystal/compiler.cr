@@ -215,6 +215,9 @@ module Crystal
     # Whether to link statically
     property? static = false
 
+    # Selects the compiler backend.
+    property backend : BackendKind = BackendKind::LLVM
+
     property dependency_printer : DependencyPrinter? = nil
 
     # Program that was created for the last compilation.
@@ -358,6 +361,13 @@ module Crystal
           exit 1
         end
       {% end %}
+
+      if backend.go?
+        @progress_tracker.stage("Codegen (go)") do
+          GoBackend.new.generate(program, node, output_filename)
+        end
+        return [] of CompilationUnit
+      end
 
       llvm_modules = @progress_tracker.stage("Codegen (crystal)") do
         program.codegen node, debug: debug, frame_pointers: frame_pointers,
